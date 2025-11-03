@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Weekly Timesheet</title>
+
+  <!-- Tailwind CSS (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React + ReactDOM (UMD) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <!-- Babel Standalone (so the inline JSX is compiled in the browser) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    html, body, #root { height: 100%; }
+    body { background: #f8fafc; color: #0f172a; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- Your original JSX, inlined for GitHub Pages. -->
+  <script type="text/babel" data-presets="env,react">
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+// --- Constants --------------------------------------------------------------
+const DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const SLOT_MINUTES = 15;            // minutes per slot
+const START_HOUR = 7;               // grid start hour (inclusive)
+const END_HOUR = 19;                // grid end hour (exclusive)
+const SLOT_HEIGHT_PX = 28;          // vertical size per slot
+const DAY_HEADER_PX = 96;           // fixed header height so 7am aligns to first cell
+const TIME_COL_PX = 80;             // width of left time labels
+
+const COLORS = {
+  palette: [
+    "#3b82f6", "#22c55e", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4",
+    "#f97316", "#10b981", "#eab308", "#ec4899", "#14b8a6", "#a855f7",
+    "#d946ef", "#0ea5e9"
+  ],
+  leave: "#cbd5e1",
+  wfh: "#a7f3d0",
+};
+
+// --- Date/Time helpers ------------------------------------------------------
+function startOfWeekMonday(date = new Date()) {
+  const d = new Date(date);
+  const day = (d.getDay() + 6) % 7; // convert Sun=0..Sat=6 -> Mon=0..Sun=6
+  d.setDate(d.getDate() - day);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+const addDays = (date, n) => { const d = new Date(date); d.setDate(d.getDate() + n); return d; };
+const ymd = (date) => date.toISOString().slice(0, 10);
+
+function minutesToLabel(mins) {
+  let h = Math.floor(mins / 60);
+  const m = mins % 60;
+  const ampm = h >= 12 ? "pm" : "am";
+  if (h === 0) h = 12; if (h > 12) h -= 12;
+  return `${h}${m === 0 ? "" : ":" + String(m).padStart(2, "0")} ${ampm}`;
+}
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+// --- Local storage state hook ----------------------------------------------
+function useLocalStorage(key, initial) {
+  const [state, setState] = useState(() => {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : initial;
+    } catch {
+      return initial;
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(state)); } catch {}
+  }, [key, state]);
+  return [state, setState];
+}
+
+function nextDistinctColor(used) {
+  // pick next unused from palette; if all used, rotate
+  for (const c of COLORS.palette) if (!used.includes(c)) return c;
+  return COLORS.palette[(used.length) % COLORS.palette.length];
+}
+
+// --- Component --------------------------------------------------------------
+function TimesheetApp() {
+  // State
+  const [weekStart, setWeekStart] = useState(() => startOfWeekMonday(new Date()));
+  const [data, setData] = useLocalStorage("timesheet.data.v6", {});                    // { ymd: [{start,end,text,color}] }
+  const [dayModes, setDayModes] = useLocalStorage("timesheet.dayModes.v5", {});        // { ymd: "normal"|"leave"|"wfh" }
+  const [taskTemplates, setTaskTemplates] = useLocalStorage(
+    "timesheet.templates.v2",
+    ["Brief Development", "Site Visit", "Meeting", "Design Work"]
+  );
+  const [taskColors, setTaskColors] = useLocalStorage("timesheet.taskColors.v1", {});  // { name: color }
+  const [showTasks, setShowTasks] = useState(true);
+  const [addingTask, setAddingTask] = useState(false);
+  const [newTaskName, setNewTaskName] = useState("");
+  const [newTaskColor, setNewTaskColor] = useState("#3b82f6");
+
+  // Grid derived
+  const totalSlots = useMemo(() => (END_HOUR - START_HOUR) * (60 / SLOT_MINUTES), []);
+  const slotLabels = useMemo(
+    () => Array.from({ length: totalSlots }, (_, i) => minutesToLabel(START_HOUR * 60 + i * SLOT_MINUTES)),
+    [totalSlots]
+  );
+
+  // Selection & refs
+  const [sel, setSel] = useState(null); // {dayIndex,start,end,active}
+  const daySlotRefs = useRef({});       // key: dayIndex -> HTMLElement
+
+  // Editor modal state
+  const [editor, setEditor] = useState(null); // {date,start,end}
+  const [detail, setDetail] = useState("");
+  const [taskType, setTaskType] = useState(taskTemplates[0] || "");
+
+  const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart]);
+
+  const dayTotals = useMemo(() => {
+    const map = {};
+    for (const d of days) {
+      const key = ymd(d);
+      const items = data[key] || [];
+      const mins = items.reduce((acc, ev) => acc + (ev.end - ev.start) * SLOT_MINUTES, 0);
+      map[key] = mins / 60;
+    }
+    return map;
+  }, [days, data]);
+  const weekTotal = Object.values(dayTotals).reduce((a, b) => a + b, 0);
+
+  // --- Helpers --------------------------------------------------------------
+  function colorForTask(name) {
+    const n = (name || "").trim();
+    return taskColors[n] || (() => {
+      const used = Object.values(taskColors);
+      const c = nextDistinctColor(used);
+      if (n) setTaskColors({ ...taskColors, [n]: c });
+      return c;
+    })();
+  }
+
+  function openEditor(payload) {
+    setEditor(payload);
+    setDetail("");
+    setTaskType(taskTemplates[0] || "");
+  }
+
+  function saveEditor() {
+    if (!editor) return;
+    const name = taskType && taskType.trim() ? taskType.trim() : "Task";
+    const text = detail.trim() ? `${name} – ${detail.trim()}` : name;
+    colorForTask(name); // ensure color is registered
+    const key = ymd(editor.date);
+    const curr = data[key] || [];
+    const next = curr.concat([{ start: editor.start, end: editor.end, text, color: taskColors[name] || colorForTask(name) }]);
+    setData({ ...data, [key]: mergeOverlaps(next) });
+    setEditor(null);
+  }
+
+  function mergeOverlaps(events) {
+    const sorted = events.slice().sort((a, b) => a.start - b.start);
+    const out = [];
+    for (const e of sorted) {
+      const last = out[out.length - 1];
+      if (last && last.text === e.text && last.color === e.color && e.start <= last.end) {
+        last.end = Math.max(last.end, e.end);
+      } else {
+        out.push({ ...e });
+      }
+    }
+    return out;
+  }
+
+  // --- Pointer selection logic ---------------------------------------------
+  function slotFromEvent(dayIndex, e) {
+    const el = daySlotRefs.current[dayIndex];
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const y = clamp(e.clientY - rect.top, 0, rect.height - 1);
+    const slotIndex = clamp(Math.floor(y / SLOT_HEIGHT_PX), 0, totalSlots - 1);
+    return slotIndex;
+  }
+  function handleDown(dayIndex, e) {
+    const s = slotFromEvent(dayIndex, e); if (s == null) return;
+    setSel({ dayIndex, start: s, end: s + 1, active: true });
+  }
+  function handleMove(dayIndex, e) {
+    if (!sel || !sel.active || sel.dayIndex !== dayIndex) return;
+    const s = slotFromEvent(dayIndex, e); if (s == null) return;
+    const start = Math.min(sel.start, s);
+    const end = Math.max(sel.start, s + 1);
+    setSel({ ...sel, start, end });
+  }
+  function handleUp(dayIndex) {
+    if (sel && sel.active && sel.dayIndex === dayIndex) {
+      const date = days[dayIndex];
+      setEditor({ date, start: sel.start, end: sel.end });
+    }
+    setSel(null);
+  }
+  useEffect(() => {
+    const onUp = () => setSel((s) => (s && s.active ? { ...s, active: false } : s));
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, []);
+
+  // --- Task template management --------------------------------------------
+  function submitNewTask() {
+    const name = newTaskName.trim();
+    if (!name) return;
+    const color = newTaskColor || nextDistinctColor(Object.values(taskColors));
+    if (!taskTemplates.includes(name)) setTaskTemplates([...taskTemplates, name]);
+    setTaskColors({ ...taskColors, [name]: color });
+    setNewTaskName("");
+    setAddingTask(false);
+  }
+
+  function labelRange(startSlot, endSlot) {
+    const sM = START_HOUR * 60 + startSlot * SLOT_MINUTES;
+    const eM = START_HOUR * 60 + endSlot * SLOT_MINUTES;
+    return `${minutesToLabel(sM)} – ${minutesToLabel(eM)}`;
+  }
+
+  // --- Lightweight runtime self-tests (acts as basic test cases) -----------
+  useEffect(() => {
+    runSelfTests();
+  }, []);
+
+  function runSelfTests() {
+    const tests = [];
+
+    // minutesToLabel basic cases
+    tests.push({ name: "minutesToLabel 07:00", ok: minutesToLabel(7*60) === "7 am" });
+    tests.push({ name: "minutesToLabel 12:30", ok: minutesToLabel(12*60+30) === "12:30 pm" });
+    tests.push({ name: "minutesToLabel 00:00", ok: minutesToLabel(0) === "12 am" });
+
+    // mergeOverlaps behaviour
+    const merged = mergeOverlaps([
+      { start: 0, end: 2, text: "A", color: "#000" },
+      { start: 1, end: 3, text: "A", color: "#000" },
+      { start: 4, end: 5, text: "B", color: "#111" },
+    ]);
+    tests.push({ name: "mergeOverlaps merges same text/color", ok: merged.length === 2 && merged[0].start === 0 && merged[0].end === 3 });
+
+    const results = tests.map(t => `${t.ok ? "✅" : "❌"} ${t.name}`).join(" | ");
+    console.log("[TimesheetApp tests]", results);
+  }
+
+  // --- Render ---------------------------------------------------------------
+  return (
+    <div className="min-h-screen w-full bg-slate-50 text-slate-900 flex">
+      {/* Main Timesheet Section */}
+      <div className="flex-1 overflow-auto">
+        {/* Toolbar */}
+        <div className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-200">
+          <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
+            <div className="text-xl font-semibold">Weekly Timesheet</div>
+            <div className="ml-auto flex items-center gap-2">
+              <button className="px-3 py-1.5 rounded-xl border hover:bg-slate-100" onClick={() => setWeekStart(addDays(weekStart, -7))}>◀︎ Prev</button>
+              <button className="px-3 py-1.5 rounded-xl border hover:bg-slate-100" onClick={() => setWeekStart(startOfWeekMonday(new Date()))}>Today</button>
+              <button className="px-3 py-1.5 rounded-xl border hover:bg-slate-100" onClick={() => setWeekStart(addDays(weekStart, 7))}>Next ▶︎</button>
+              <button className="px-3 py-1.5 rounded-xl border hover:bg-slate-100" onClick={() => setShowTasks(v => !v)}>{showTasks ? 'Hide Tasks ▸' : 'Show Tasks ◂'}</button>
+            </div>
+          </div>
+        </div>
+
+        {/* Week Summary */}
+        <div className="max-w-7xl mx-auto px-4 mt-4">
+          <div className="flex items-end justify-between">
+            <div className="text-lg font-medium">
+              {weekStart.toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}
+              {" – "}
+              {addDays(weekStart, 6).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })}
+            </div>
+            <div className="text-sm text-slate-600">
+              Week total: <span className="font-semibold text-slate-800">{weekTotal.toFixed(2)}</span> h
+            </div>
+          </div>
+        </div>
+
+        {/* Time Grid */}
+        <div className="max-w-7xl mx-auto px-4 mt-6">
+          {/* Row 1: blank time header + day headers */}
+          <div className={`grid`} style={{ gridTemplateColumns: `${TIME_COL_PX}px 1fr` }}>
+            <div style={{ height: DAY_HEADER_PX }} className="bg-slate-50 border-y border-slate-200" />
+            <div className="grid grid-cols-7 gap-3">
+              {days.map((date, dayIdx) => {
+                const key = ymd(date);
+                const mode = dayModes[key] || "normal";
+                return (
+                  <div key={dayIdx} style={{ height: DAY_HEADER_PX, minWidth: "140px" }} className="rounded-2xl border border-slate-200 overflow-hidden bg-white">
+                    <div className="h-full px-3 py-2 flex items-center justify-between bg-slate-50">
+                      <div>
+                        <div className="font-medium">{DAY_LABELS[dayIdx]}</div>
+                        <div className="text-slate-500 text-sm">{date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</div>
+                        <div className="text-slate-500 text-sm">{(dayTotals[key] || 0).toFixed(2)} h</div>
+                      </div>
+                      <select className="text-sm border rounded-lg px-2 py-1" value={mode} onChange={(e) => setDayModes({ ...dayModes, [key]: e.target.value })}>
+                        <option value="normal">Normal</option>
+                        <option value="leave">Leave</option>
+                        <option value="wfh">WFH</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Row 2: time labels column + selectable day columns */}
+          <div className={`grid`} style={{ gridTemplateColumns: `${TIME_COL_PX}px 1fr` }}>
+            {/* Time labels */}
+            <div className="border-r border-slate-200 bg-slate-50 select-none">
+              {slotLabels.map((label, i) => (
+                <div key={i} style={{ height: SLOT_HEIGHT_PX }} className="text-xs text-slate-600 flex items-center justify-end pr-2 border-b border-slate-100">{label}</div>
+              ))}
+            </div>
+            {/* Day columns */}
+            <div className="grid grid-cols-7 gap-3">
+              {days.map((date, dayIdx) => {
+                const key = ymd(date);
+                const mode = dayModes[key] || "normal";
+                return (
+                  <div key={dayIdx} className="relative rounded-2xl border border-slate-200 overflow-hidden bg-white">
+                    {/* Slot grid */}
+                    <div
+                      ref={(el) => (daySlotRefs.current[dayIdx] = el)}
+                      className="relative"
+                      style={{ background: mode === 'leave' ? COLORS.leave : mode === 'wfh' ? COLORS.wfh : 'white' }}
+                      onMouseDown={(e) => handleDown(dayIdx, e)}
+                      onMouseMove={(e) => handleMove(dayIdx, e)}
+                      onMouseUp={() => handleUp(dayIdx)}
+                    >
+                      {Array.from({ length: totalSlots }).map((_, i) => (
+                        <div key={i} style={{ height: SLOT_HEIGHT_PX }} className={`border-b border-slate-100 ${i % (60 / SLOT_MINUTES) === 0 ? 'bg-slate-50/40' : ''}`} />
+                      ))}
+
+                      {/* Existing entries */}
+                      {(data[key] || []).map((ev, idx) => {
+                        const top = ev.start * SLOT_HEIGHT_PX;
+                        const height = (ev.end - ev.start) * SLOT_HEIGHT_PX - 2;
+                        return (
+                          <div
+                            key={idx}
+                            className="absolute left-1 right-1 rounded-xl shadow-sm text-white text-xs p-1 overflow-hidden"
+                            style={{ top, height, background: ev.color }}
+                          >
+                            <div className="font-semibold truncate">{ev.text}</div>
+                            <div>{labelRange(ev.start, ev.end)}</div>
+                          </div>
+                        );
+                      })}
+
+                      {/* Active selection overlay */}
+                      {sel && sel.dayIndex === dayIdx && (
+                        <div
+                          className="absolute inset-x-1 rounded-xl border-2 border-blue-500 bg-blue-200/30"
+                          style={{ top: sel.start * SLOT_HEIGHT_PX, height: (sel.end - sel.start) * SLOT_HEIGHT_PX }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Right Tasks Panel (collapsible) */}
+      <div className={`${showTasks ? 'w-80' : 'w-10'} transition-all duration-200 bg-white border-l border-slate-200 flex flex-col`}>
+        <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200">
+          <div className="text-sm font-semibold">{showTasks ? 'Tasks' : ''}</div>
+          <button className="text-xs px-2 py-1 rounded-lg border" onClick={() => setShowTasks(v => !v)}>{showTasks ? '▸' : '◂'}</button>
+        </div>
+        {showTasks && (
+          <div className="p-3 flex-1 overflow-auto">
+            <ul className="space-y-2 mb-4">
+              {taskTemplates.map((t, i) => {
+                const color = taskColors[t] || nextDistinctColor(Object.values(taskColors));
+                return (
+                  <li key={i} className="px-3 py-2 rounded-lg border border-slate-200 text-sm flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-block w-3 h-3 rounded" style={{ background: color }}></span>
+                      <span>{t}</span>
+                    </div>
+                    <input
+                      aria-label={`Color for ${t}`}
+                      type="color"
+                      value={color}
+                      onChange={(e) => setTaskColors({ ...taskColors, [t]: e.target.value })}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+
+            {/* Add new task with color picker */}
+            {!addingTask ? (
+              <button
+                className="w-full px-3 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700"
+                onClick={() => { setNewTaskColor(nextDistinctColor(Object.values(taskColors))); setAddingTask(true); }}
+              >
+                + Add Task
+              </button>
+            ) : (
+              <div className="border rounded-xl p-3 space-y-2">
+                <label className="text-xs font-medium">Task name</label>
+                <input
+                  className="w-full border rounded-lg px-2 py-1"
+                  value={newTaskName}
+                  onChange={(e) => setNewTaskName(e.target.value)}
+                  placeholder="e.g., Reporting"
+                />
+                <label className="text-xs font-medium">Colour</label>
+                <div className="flex items-center gap-2">
+                  <input type="color" value={newTaskColor} onChange={(e) => setNewTaskColor(e.target.value)} />
+                  <span className="text-xs text-slate-500">Pick a colour for this task</span>
+                </div>
+                <div className="flex gap-2 justify-end">
+                  <button className="px-3 py-1.5 rounded-lg border" onClick={() => { setAddingTask(false); setNewTaskName(""); }}>Cancel</button>
+                  <button className="px-3 py-1.5 rounded-lg bg-blue-600 text-white" onClick={submitNewTask}>Add</button>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4 text-xs text-slate-500">Colours are unique per task. You can change them at any time.</div>
+          </div>
+        )}
+      </div>
+
+      {/* Editor (modal) */}
+      {editor && (
+        <div
+          className="fixed inset-0 z-20 flex items-center justify-center bg-black/30 p-4"
+          onMouseDown={(e) => { if (e.target === e.currentTarget) setEditor(null); }}
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-xl p-5">
+            <div className="text-lg font-semibold mb-2">Add Task Entry</div>
+            <label className="block text-sm font-medium mb-1">Task</label>
+            <select
+              className="w-full border rounded-xl px-3 py-2 mb-3"
+              value={taskType}
+              onChange={e => setTaskType(e.target.value)}
+            >
+              {taskTemplates.map((t, i) => <option key={i} value={t}>{t}</option>)}
+            </select>
+            <label className="block text-sm font-medium mb-1">Details (optional)</label>
+            <textarea
+              value={detail}
+              onChange={e => setDetail(e.target.value)}
+              rows={3}
+              className="w-full border rounded-xl px-3 py-2 mb-3"
+              placeholder="e.g., Heather Drive site visit"
+            />
+            <div className="mb-3 text-sm text-slate-700 bg-slate-50 rounded-xl px-3 py-2">{labelRange(editor.start, editor.end)}</div>
+            <div className="flex items-center justify-between text-xs text-slate-500 mb-4">
+              <div className="flex items-center gap-2">
+                <span className="inline-block w-3 h-3 rounded" style={{ background: colorForTask(taskType) }}></span>
+                <span>Colour: {taskColors[taskType] || colorForTask(taskType)}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span>Change:</span>
+                <input
+                  type="color"
+                  value={taskColors[taskType] || colorForTask(taskType)}
+                  onChange={(e) => setTaskColors({ ...taskColors, [taskType]: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button className="px-3 py-2 rounded-xl border hover:bg-slate-100" onClick={() => setEditor(null)}>Cancel</button>
+              <button className="px-3 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700" onClick={saveEditor}>Save</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+// Expose globally for mounting
+window.TimesheetApp = TimesheetApp;
+
+  </script>
+
+  <!-- Mount after everything has loaded -->
+  <script>
+    window.addEventListener("load", function() {
+      try {
+        const root = ReactDOM.createRoot(document.getElementById("root"));
+        const App = window.TimesheetApp || (typeof TimesheetApp !== "undefined" ? TimesheetApp : null);
+        if (!App) throw new Error("TimesheetApp is not defined");
+        root.render(React.createElement(App));
+      } catch (err) {
+        console.error("Failed to mount app:", err);
+        const el = document.getElementById("root");
+        if (el) el.innerHTML = '<div style="padding:16px;color:#b91c1c;">Mount error: ' + (err && err.message ? err.message : err) + '</div>';
+      }
+    });
+  </script>
+</body>
+</html>
