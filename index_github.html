@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Weekly Timesheet</title>
+  <!-- Tailwind for styling -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React + ReactDOM (UMD) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <style>
+    html, body, #root { height: 100%; }
+    body { background: #f8fafc; color: #0f172a; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script>
+  // Mount only after all scripts are fully loaded
+  window.addEventListener("load", function () {
+    const { useState, useMemo, useEffect, useRef } = React;
+    const h = React.createElement;
+
+    // ---------- Constants ----------
+    const DAY_LABELS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+    const SLOT_MINUTES = 15;
+    const START_HOUR = 7;
+    const END_HOUR = 19;
+    const SLOT_HEIGHT_PX = 28;
+    const DAY_HEADER_PX = 96;
+    const TIME_COL_PX = 80;
+    const COLORS = {
+      palette:["#3b82f6","#22c55e","#f59e0b","#ef4444","#8b5cf6","#06b6d4","#f97316","#10b981","#eab308","#ec4899","#14b8a6","#a855f7","#d946ef","#0ea5e9"],
+      leave:"#cbd5e1",
+      wfh:"#a7f3d0"
+    };
+
+    // ---------- Helpers ----------
+    function startOfWeekMonday(date = new Date()) {
+      const d = new Date(date);
+      const day = (d.getDay() + 6) % 7;
+      d.setDate(d.getDate() - day);
+      d.setHours(0, 0, 0, 0);
+      return d;
+    }
+    const addDays = (date, n) => { const d = new Date(date); d.setDate(d.getDate() + n); return d; };
+    const ymd = (date) => date.toISOString().slice(0, 10);
+    function minutesToLabel(mins) {
+      let hh = Math.floor(mins / 60);
+      const mm = mins % 60;
+      const ampm = hh >= 12 ? "pm" : "am";
+      if (hh === 0) hh = 12;
+      if (hh > 12) hh -= 12;
+      return hh + (mm === 0 ? "" : (":" + String(mm).padStart(2, "0"))) + " " + ampm;
+    }
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+    function useLocalStorage(key, initial) {
+      const [state, setState] = useState(() => {
+        try {
+          const raw = localStorage.getItem(key);
+          return raw ? JSON.parse(raw) : initial;
+        } catch (e) {
+          return initial;
+        }
+      });
+      useEffect(() => {
+        try { localStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
+      }, [key, state]);
+      return [state, setState];
+    }
+
+    function nextDistinctColor(used) {
+      for (const c of COLORS.palette) if (!used.includes(c)) return c;
+      return COLORS.palette[used.length % COLORS.palette.length];
+    }
+
+    // ---------- App ----------
+    function TimesheetApp() {
+      const [weekStart, setWeekStart] = useState(() => startOfWeekMonday(new Date()));
+      const [data, setData] = useLocalStorage("timesheet.data.v6", {});
+      const [dayModes, setDayModes] = useLocalStorage("timesheet.dayModes.v5", {});
+      const [taskTemplates, setTaskTemplates] = useLocalStorage("timesheet.templates.v2", ["Brief Development","Site Visit","Meeting","Design Work"]);
+      const [taskColors, setTaskColors] = useLocalStorage("timesheet.taskColors.v1", {});
+      const [showTasks, setShowTasks] = useState(true);
+      const [addingTask, setAddingTask] = useState(false);
+      const [newTaskName, setNewTaskName] = useState("");
+      const [newTaskColor, setNewTaskColor] = useState("#3b82f6");
+
+      const totalSlots = useMemo(() => (END_HOUR - START_HOUR) * (60 / SLOT_MINUTES), []);
+      const slotLabels = useMemo(
+        () => Array.from({ length: totalSlots }, (_, i) => minutesToLabel(START_HOUR * 60 + i * SLOT_MINUTES)),
+        [totalSlots]
+      );
+
+      const [sel, setSel] = useState(null); // {dayIndex,start,end,active}
+      const daySlotRefs = useRef({});
+
+      const [editor, setEditor] = useState(null); // {date,start,end}
+      const [detail, setDetail] = useState("");
+      const [taskType, setTaskType] = useState(taskTemplates[0] || "");
+
+      const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart]);
+
+      const dayTotals = useMemo(() => {
+        const m = {};
+        for (const d of days) {
+          const key = ymd(d);
+          const items = data[key] || [];
+          const mins = items.reduce((acc, ev) => acc + (ev.end - ev.start) * SLOT_MINUTES, 0);
+          m[key] = mins / 60;
+        }
+        return m;
+      }, [days, data]);
+      const weekTotal = Object.values(dayTotals).reduce((a, b) => a + b, 0);
+
+      function colorForTask(name) {
+        const n = (name || "").trim();
+        if (taskColors[n]) return taskColors[n];
+        const used = Object.values(taskColors);
+        const c = nextDistinctColor(used);
+        if (n) setTaskColors({ ...taskColors, [n]: c });
+        return c;
+      }
+
+      function mergeOverlaps(events) {
+        const sorted = events.slice().sort((a, b) => a.start - b.start);
+        const out = [];
+        for (const e of sorted) {
+          const last = out[out.length - 1];
+          if (last && last.text === e.text && last.color === e.color && e.start <= last.end) {
+            last.end = Math.max(last.end, e.end);
+          } else {
+            out.push({ ...e });
+          }
+        }
+        return out;
+      }
+
+      function saveEditor() {
+        if (!editor) return;
+        const name = (taskType && taskType.trim()) ? taskType.trim() : "Task";
+        const text = detail.trim() ? (name + " – " + detail.trim()) : name;
+        const color = taskColors[name] || colorForTask(name);
+        const key = ymd(editor.date);
+        const curr = data[key] || [];
+        const next = curr.concat([{ start: editor.start, end: editor.end, text, color }]);
+        setData({ ...data, [key]: mergeOverlaps(next) });
+        setEditor(null);
+        setDetail("");
+      }
+
+      function slotFromEvent(dayIndex, e) {
+        const el = daySlotRefs.current[dayIndex];
+        if (!el) return null;
+        const rect = el.getBoundingClientRect();
+        const y = clamp(e.clientY - rect.top, 0, rect.height - 1);
+        const slotIndex = clamp(Math.floor(y / SLOT_HEIGHT_PX), 0, totalSlots - 1);
+        return slotIndex;
+      }
+      function handleDown(dayIndex, e) {
+        const s = slotFromEvent(dayIndex, e);
+        if (s == null) return;
+        setSel({ dayIndex, start: s, end: s + 1, active: true });
+      }
+      function handleMove(dayIndex, e) {
+        if (!sel || !sel.active || sel.dayIndex !== dayIndex) return;
+        const s = slotFromEvent(dayIndex, e);
+        if (s == null) return;
+        const start = Math.min(sel.start, s);
+        const end = Math.max(sel.start, s + 1);
+        setSel({ ...sel, start, end });
+      }
+      function handleUp(dayIndex) {
+        if (sel && sel.active && sel.dayIndex === dayIndex) {
+          const date = days[dayIndex];
+          setEditor({ date, start: sel.start, end: sel.end });
+        }
+        setSel(null);
+      }
+
+      function labelRange(startSlot, endSlot) {
+        const sM = START_HOUR * 60 + startSlot * SLOT_MINUTES;
+        const eM = START_HOUR * 60 + endSlot * SLOT_MINUTES;
+        return minutesToLabel(sM) + " – " + minutesToLabel(eM);
+      }
+
+      // ---------- UI pieces ----------
+      const Toolbar = h("div", { className: "sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-200" },
+        h("div", { className: "max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3" },
+          h("div", { className: "text-xl font-semibold" }, "Weekly Timesheet"),
+          h("div", { className: "ml-auto flex items-center gap-2" },
+            h("button", { className: "px-3 py-1.5 rounded-xl border hover:bg-slate-100", onClick: () => setWeekStart(addDays(weekStart, -7)) }, "◀︎ Prev"),
+            h("button", { className: "px-3 py-1.5 rounded-xl border hover:bg-slate-100", onClick: () => setWeekStart(startOfWeekMonday(new Date())) }, "Today"),
+            h("button", { className: "px-3 py-1.5 rounded-xl border hover:bg-slate-100", onClick: () => setWeekStart(addDays(weekStart, 7)) }, "Next ▶︎"),
+            h("button", { className: "px-3 py-1.5 rounded-xl border hover:bg-slate-100", onClick: () => setShowTasks(v => !v) }, showTasks ? "Hide Tasks ▸" : "Show Tasks ◂")
+          )
+        )
+      );
+
+      const WeekSummary = h("div", { className: "max-w-7xl mx-auto px-4 mt-4" },
+        h("div", { className: "flex items-end justify-between" },
+          h("div", { className: "text-lg font-medium" },
+            weekStart.toLocaleDateString(undefined, { month: "long", day: "numeric" }), " – ",
+            addDays(weekStart, 6).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" })
+          ),
+          h("div", { className: "text-sm text-slate-600" },
+            "Week total: ", h("span", { className: "font-semibold text-slate-800" }, weekTotal.toFixed(2)), " h"
+          )
+        )
+      );
+
+      function DayHeaders() {
+        return h("div", { className: "grid", style: { gridTemplateColumns: TIME_COL_PX + "px 1fr" } },
+          h("div", { style: { height: DAY_HEADER_PX + "px" }, className: "bg-slate-50 border-y border-slate-200" }),
+          h("div", { className: "grid grid-cols-7 gap-3" },
+            days.map((date, dayIdx) => {
+              const key = ymd(date);
+              const mode = dayModes[key] || "normal";
+              return h("div", { key: dayIdx, style: { height: DAY_HEADER_PX + "px", minWidth: "140px" }, className: "rounded-2xl border border-slate-200 overflow-hidden bg-white" },
+                h("div", { className: "h-full px-3 py-2 flex items-center justify-between bg-slate-50" },
+                  h("div", null,
+                    h("div", { className: "font-medium" }, DAY_LABELS[dayIdx]),
+                    h("div", { className: "text-slate-500 text-sm" }, date.toLocaleDateString(undefined, { month: "short", day: "numeric" })),
+                    h("div", { className: "text-slate-500 text-sm" }, (dayTotals[key] || 0).toFixed(2), " h")
+                  ),
+                  h("select", { className: "text-sm border rounded-lg px-2 py-1", value: mode, onChange: (e) => setDayModes({ ...dayModes, [key]: e.target.value }) },
+                    h("option", { value: "normal" }, "Normal"),
+                    h("option", { value: "leave" }, "Leave"),
+                    h("option", { value: "wfh" }, "WFH")
+                  )
+                )
+              );
+            })
+          )
+        );
+      }
+
+      function TimeAndDays() {
+        return h("div", { className: "grid", style: { gridTemplateColumns: TIME_COL_PX + "px 1fr" } },
+          // time labels
+          h("div", { className: "border-r border-slate-200 bg-slate-50 select-none" },
+            slotLabels.map((label, i) =>
+              h("div", { key: i, style: { height: SLOT_HEIGHT_PX + "px" }, className: "text-xs text-slate-600 flex items-center justify-end pr-2 border-b border-slate-100" }, label)
+            )
+          ),
+          // day columns
+          h("div", { className: "grid grid-cols-7 gap-3" },
+            days.map((date, dayIdx) => {
+              const key = ymd(date);
+              const mode = dayModes[key] || "normal";
+              return h("div", { key: dayIdx, className: "relative rounded-2xl border border-slate-200 overflow-hidden bg-white" },
+                h("div", {
+                  ref: (el) => { if (!daySlotRefs.current) daySlotRefs.current = {}; daySlotRefs.current[dayIdx] = el; },
+                  className: "relative",
+                  style: { background: mode === "leave" ? COLORS.leave : (mode === "wfh" ? COLORS.wfh : "white") },
+                  onMouseDown: (e) => handleDown(dayIdx, e),
+                  onMouseMove: (e) => handleMove(dayIdx, e),
+                  onMouseUp: () => handleUp(dayIdx)
+                },
+                  Array.from({ length: totalSlots }).map((_, i) =>
+                    h("div", { key: i, style: { height: SLOT_HEIGHT_PX + "px" }, className: "border-b border-slate-100" + (i % (60 / SLOT_MINUTES) === 0 ? " bg-slate-50/40" : "") })
+                  ),
+                  (data[key] || []).map((ev, idx) =>
+                    h("div", {
+                        key: idx,
+                        className: "absolute left-1 right-1 rounded-xl shadow-sm text-white text-xs p-1 overflow-hidden",
+                        style: { top: (ev.start * SLOT_HEIGHT_PX) + "px", height: ((ev.end - ev.start) * SLOT_HEIGHT_PX - 2) + "px", background: ev.color }
+                      },
+                      h("div", { className: "font-semibold truncate" }, ev.text),
+                      h("div", null, labelRange(ev.start, ev.end))
+                    )
+                  ),
+                  (sel && sel.dayIndex === dayIdx)
+                    ? h("div", { className: "absolute inset-x-1 rounded-xl border-2 border-blue-500 bg-blue-200/30", style: { top: (sel.start * SLOT_HEIGHT_PX) + "px", height: ((sel.end - sel.start) * SLOT_HEIGHT_PX) + "px" } })
+                    : null
+                )
+              );
+            })
+          )
+        );
+      }
+
+      function TasksPanel() {
+        const widthClass = showTasks ? "w-80" : "w-10";
+        return h("div", { className: widthClass + " transition-all duration-200 bg-white border-l border-slate-200 flex flex-col" },
+          h("div", { className: "flex items-center justify-between px-3 py-2 border-b border-slate-200" },
+            h("div", { className: "text-sm font-semibold" }, showTasks ? "Tasks" : ""),
+            h("button", { className: "text-xs px-2 py-1 rounded-lg border", onClick: () => setShowTasks(v => !v) }, showTasks ? "▸" : "◂")
+          ),
+          showTasks ? h("div", { className: "p-3 flex-1 overflow-auto" },
+            h("ul", { className: "space-y-2 mb-4" },
+              taskTemplates.map((t, i) => {
+                const color = taskColors[t] || nextDistinctColor(Object.values(taskColors));
+                return h("li", { key: i, className: "px-3 py-2 rounded-lg border border-slate-200 text-sm flex items-center justify-between gap-2" },
+                  h("div", { className: "flex items-center gap-2" },
+                    h("span", { className: "inline-block w-3 h-3 rounded", style: { background: color } }),
+                    h("span", null, t)
+                  ),
+                  h("input", { type: "color", "aria-label": "Color for " + t, value: color, onChange: (e) => setTaskColors({ ...taskColors, [t]: e.target.value }) })
+                );
+              })
+            ),
+            !addingTask
+              ? h("button", { className: "w-full px-3 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-700", onClick: () => { setNewTaskColor(nextDistinctColor(Object.values(taskColors))); setAddingTask(true); } }, "+ Add Task")
+              : h("div", { className: "border rounded-xl p-3 space-y-2" },
+                  h("label", { className: "text-xs font-medium" }, "Task name"),
+                  h("input", { className: "w-full border rounded-lg px-2 py-1", value: newTaskName, onChange: (e) => setNewTaskName(e.target.value), placeholder: "e.g., Reporting" }),
+                  h("label", { className: "text-xs font-medium" }, "Colour"),
+                  h("div", { className: "flex items-center gap-2" },
+                    h("input", { type: "color", value: newTaskColor, onChange: (e) => setNewTaskColor(e.target.value) }),
+                    h("span", { className: "text-xs text-slate-500" }, "Pick a colour for this task")
+                  ),
+                  h("div", { className: "flex gap-2 justify-end" },
+                    h("button", { className: "px-3 py-1.5 rounded-lg border", onClick: () => { setAddingTask(false); setNewTaskName(""); } }, "Cancel"),
+                    h("button", { className: "px-3 py-1.5 rounded-lg bg-blue-600 text-white", onClick: () => {
+                        const name = newTaskName.trim(); if (!name) return;
+                        const color = newTaskColor || nextDistinctColor(Object.values(taskColors));
+                        if (!taskTemplates.includes(name)) setTaskTemplates([...taskTemplates, name]);
+                        setTaskColors({ ...taskColors, [name]: color });
+                        setNewTaskName(""); setAddingTask(false);
+                      } }, "Add")
+                  )
+                ),
+            h("div", { className: "mt-4 text-xs text-slate-500" }, "Colours are unique per task. You can change them at any time.")
+          ) : null
+        );
+      }
+
+      function EditorModal() {
+        if (!editor) return null;
+        return h("div", { className: "fixed inset-0 z-20 flex items-center justify-center bg-black/30 p-4", onMouseDown: (e) => { if (e.target === e.currentTarget) setEditor(null); } },
+          h("div", { className: "w-full max-w-md bg-white rounded-2xl shadow-xl p-5" },
+            h("div", { className: "text-lg font-semibold mb-2" }, "Add Task Entry"),
+            h("label", { className: "block text-sm font-medium mb-1" }, "Task"),
+            h("select", { className: "w-full border rounded-xl px-3 py-2 mb-3", value: taskType, onChange: (e) => setTaskType(e.target.value) },
+              taskTemplates.map((t, i) => h("option", { key: i, value: t }, t))
+            ),
+            h("label", { className: "block text-sm font-medium mb-1" }, "Details (optional)"),
+            h("textarea", { value: detail, onChange: (e) => setDetail(e.target.value), rows: 3, className: "w-full border rounded-xl px-3 py-2 mb-3", placeholder: "e.g., Heather Drive site visit" }),
+            h("div", { className: "mb-3 text-sm text-slate-700 bg-slate-50 rounded-xl px-3 py-2" }, labelRange(editor.start, editor.end)),
+            h("div", { className: "flex items-center justify-between text-xs text-slate-500 mb-4" },
+              h("div", { className: "flex items-center gap-2" },
+                h("span", { className: "inline-block w-3 h-3 rounded", style: { background: colorForTask(taskType) } }),
+                h("span", null, "Colour: ", taskColors[taskType] || colorForTask(taskType))
+              ),
+              h("div", { className: "flex items-center gap-2" },
+                h("span", null, "Change:"),
+                h("input", { type: "color", value: taskColors[taskType] || colorForTask(taskType), onChange: (e) => setTaskColors({ ...taskColors, [taskType]: e.target.value }) })
+              )
+            ),
+            h("div", { className: "flex justify-end gap-2" },
+              h("button", { className: "px-3 py-2 rounded-xl border hover:bg-slate-100", onClick: () => setEditor(null) }, "Cancel"),
+              h("button", { className: "px-3 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700", onClick: saveEditor }, "Save")
+            )
+          )
+        );
+      }
+
+      const AppRoot = h("div", { className: "min-h-screen w-full bg-slate-50 text-slate-900 flex" },
+        h("div", { className: "flex-1 overflow-auto" },
+          Toolbar,
+          WeekSummary,
+          h("div", { className: "max-w-7xl mx-auto px-4 mt-6" }, DayHeaders()),
+          h("div", { className: "max-w-7xl mx-auto px-4" }, TimeAndDays())
+        ),
+        TasksPanel(),
+        EditorModal()
+      );
+
+      const root = ReactDOM.createRoot(document.getElementById("root"));
+      root.render(AppRoot);
+    });
+  });
+  </script>
+</body>
+</html>
